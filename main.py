@@ -1,13 +1,12 @@
-from datetime import date
+from datetime import datetime, timedelta, timezone
 import hashlib
 import os
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from supabase import create_client
 
-app = FastAPI(title="Manevi Rehber API", version="1.1.0")
+app = FastAPI(title="Manevi Rehber API", version="1.2.0")
 
-# FlutterFlow web testlerinde bağlantı hatası (CORS) almamak için gerekli izinler
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -16,7 +15,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Supabase Bağlantı Bilgileri
 SUPABASE_URL = os.getenv("SUPABASE_URL", "")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY", "")
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
@@ -54,12 +52,12 @@ def get_categories():
 
 @app.get("/api/v1/daily")
 def get_daily_package(
-    category: str = Query(
-        "sabir_metanet", description="Kategori ID (örn: sabir_metanet)"
-    ),
+    category: str = Query("sabir_metanet", description="Kategori ID"),
     target_date: str = Query(None, description="Tarih (YYYY-MM-DD)"),
 ):
-    selected_date = target_date or str(date.today())
+    # Türkiye saati (UTC+3) baz alınarak bugünün tarihini bulur
+    tr_today = datetime.now(timezone(timedelta(hours=3))).date()
+    selected_date = target_date or str(tr_today)
 
     try:
         response = (
@@ -70,7 +68,6 @@ def get_daily_package(
         )
         rows = response.data
 
-        # Yeni eklenen Kültür Köşesi (Tarihte Bugün, Çocuk İsmi, Günün Yemeği)
         culture_response = supabase.table("daily_culture").select("*").execute()
         culture_rows = culture_response.data
     except Exception as e:
