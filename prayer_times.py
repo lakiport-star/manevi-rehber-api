@@ -164,6 +164,29 @@ def _months_between(start: date, end: date) -> list[tuple[int, int]]:
     return months
 
 
+_TR_FOLD = str.maketrans({"ç": "c", "ğ": "g", "ı": "i", "ö": "o", "ş": "s", "ü": "u", "â": "a", "î": "i", "û": "u"})
+
+
+def resolve_city(raw: str) -> str | None:
+    """'İzmir', 'izmir', ' Şanlıurfa ', 'sanliurfa' -> sabit kısa ad. Bulunamazsa None.
+
+    Uygulamadaki açılır liste Türkçe il adlarını doğrudan gönderebilsin diye.
+    """
+    text = (raw or "").strip().replace("İ", "i").replace("I", "ı").lower().translate(_TR_FOLD)
+    key = "".join(ch for ch in text if ch.isalnum())
+    if key in CITIES:
+        return key
+    for slug, (name, _) in CITIES.items():
+        if resolve_city_name_key(name) == key:
+            return slug
+    return None
+
+
+def resolve_city_name_key(name: str) -> str:
+    text = name.replace("İ", "i").replace("I", "ı").lower().translate(_TR_FOLD)
+    return "".join(ch for ch in text if ch.isalnum())
+
+
 def _today_tr() -> date:
     return (datetime.now(timezone.utc) + timedelta(hours=3)).date()  # Türkiye UTC+3, yaz saati yok.
 
@@ -171,13 +194,14 @@ def _today_tr() -> date:
 @router.get("/api/v1/prayer-times")
 async def prayer_times(
     response: Response,
-    city: str = Query("izmir", description="İl kısa adı, örn. izmir, istanbul, sanliurfa"),
+    city: str = Query("izmir", description="İl adı: 'İzmir' ya da kısa ad 'izmir' (Türkçe karakterli ad da olur)"),
     start: date | None = Query(None, description="YYYY-MM-DD; boşsa bugün (Türkiye saati)"),
     days: int = Query(30, ge=1, le=MAX_DAYS),
 ):
-    city = city.strip().lower()
-    if city not in CITIES:
+    slug = resolve_city(city)
+    if slug is None:
         raise HTTPException(404, detail=f"Bilinmeyen il: {city}. Liste için /api/v1/prayer-times/cities")
+    city = slug
     start = start or _today_tr()
     end = start + timedelta(days=days - 1)
 
