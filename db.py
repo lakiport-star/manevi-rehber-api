@@ -11,21 +11,41 @@ from typing import Any, Protocol
 
 
 class Repo(Protocol):
-    def rpc(self, fn: str, params: dict[str, Any]) -> Any: ...
+    def rpc(self, fn: str, params: dict[str, Any]) -> Any:
+        """Herkese açık okuma (anon yetkisi yeterli olmalı)."""
+        ...
+
+    def admin_rpc(self, fn: str, params: dict[str, Any]) -> Any:
+        """Yazma gerektiren yönetici işlemi (service_role)."""
+        ...
 
 
 class SupabaseRepo:
+    """Okumalar SUPABASE_KEY (anon) ile, yönetici işlemi SUPABASE_SERVICE_KEY ile yapılır.
+
+    service_role anahtarı RLS'yi atlar; bu yüzden herkese açık uç noktalarda
+    kullanılmaz. SUPABASE_SERVICE_KEY SADECE Render'da durur, uygulamaya asla gömülmez.
+    """
+
     def __init__(self) -> None:
         from supabase import create_client  # pip install supabase
 
-        # Render'da zaten tanımlı olan SUPABASE_KEY çalışmaya devam eder.
-        # /admin/fill-schedule kullanılacaksa SUPABASE_SERVICE_KEY (service_role) ekleyin;
-        # bu anahtar SADECE Render'da durur, uygulamaya asla gömülmez.
-        key = os.environ.get("SUPABASE_SERVICE_KEY") or os.environ["SUPABASE_KEY"]
-        self._client = create_client(os.environ["SUPABASE_URL"], key)
+        self._url = os.environ["SUPABASE_URL"]
+        self._client = create_client(self._url, os.environ["SUPABASE_KEY"])
+        self._admin_client = None
 
     def rpc(self, fn: str, params: dict[str, Any]) -> Any:
         return self._client.rpc(fn, params).execute().data
+
+    def admin_rpc(self, fn: str, params: dict[str, Any]) -> Any:
+        if self._admin_client is None:
+            from supabase import create_client
+
+            service_key = os.environ.get("SUPABASE_SERVICE_KEY")
+            if not service_key:
+                raise RuntimeError("SUPABASE_SERVICE_KEY tanımlı değil")
+            self._admin_client = create_client(self._url, service_key)
+        return self._admin_client.rpc(fn, params).execute().data
 
 
 class PsycopgRepo:
@@ -47,6 +67,9 @@ class PsycopgRepo:
             cur.execute(query, params)
             value = cur.fetchone()[0]
         return json.loads(value) if isinstance(value, str) else value
+
+    def admin_rpc(self, fn: str, params: dict[str, Any]) -> Any:
+        return self.rpc(fn, params)
 
     def execute(self, query: str, params: tuple | None = None) -> list[tuple]:
         with self._conn.cursor() as cur:
