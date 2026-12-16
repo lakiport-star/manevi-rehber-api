@@ -1,0 +1,225 @@
+"""Namaz vakitleri uç noktası (Diyanet yöntemi, Aladhan method=13).
+
+Mevcut main.py'ye eklemek için:
+
+    from prayer_times import router as prayer_router
+    app.include_router(prayer_router)
+
+Uç noktalar:
+    GET /api/v1/prayer-times?city=izmir&start=2026-12-12&days=30
+    GET /api/v1/prayer-times/cities
+
+Neden uygulama Aladhan'ı doğrudan çağırmıyor?
+  * Hesap yöntemi (Diyanet), saat formatı ve alan adları tek yerden yönetilir;
+    yarın kaynak değişirse (örn. Diyanet'in resmî verisi) uygulamayı
+    güncellemeden yalnızca bu dosya değişir.
+  * Sunucu ayı bir kez çeker ve bellekte saklar; binlerce kullanıcı Aladhan'a
+    binlerce istek atmaz.
+  * Uygulama tek istekte 30 günlük veriyi alır ve cihazda saklar; sunucu uyurken
+    veya internet yokken de vakitler gösterilir.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from datetime import date, datetime, timedelta, timezone
+
+import httpx
+from fastapi import APIRouter, HTTPException, Query, Response
+
+from cities import CITIES, COORD_OVERRIDES
+
+log = logging.getLogger("prayer_times")
+
+ALADHAN_BASE = "https://api.aladhan.com/v1"
+METHOD = 13  # Diyanet İşleri Başkanlığı
+TURKEY_TZ = "Europe/Istanbul"
+CACHE_TTL_SECONDS = 7 * 24 * 3600  # Bir ayın vakitleri değişmez; haftada bir tazelemek yeterli.
+MAX_DAYS = 31
+
+# Aladhan anahtarı -> bizim alan adımız.
+# VARSAYIM: Diyanet'in "İmsak" vakti, sabah namazı vaktinin girişidir ve
+# Aladhan'daki "Fajr" alanına karşılık gelir. Aladhan'ın "Imsak" alanı ise
+# Fajr'dan 10 dk önceki ihtiyat vaktidir; bu yüzden kullanmıyoruz.
+# Yayından önce Diyanet'in sitesindeki İzmir takvimiyle 7 gün karşılaştırılmalı.
+TIMING_MAP = {
+    "imsak": "Fajr",
+    "gunes": "Sunrise",
+    "ogle": "Dhuhr",
+    "ikindi": "Asr",
+    "aksam": "Maghrib",
+    "yatsi": "Isha",
+}
+
+HIJRI_MONTHS_TR = {
+    1: "Muharrem", 2: "Safer", 3: "Rebiülevvel", 4: "Rebiülahir",
+    5: "Cemaziyelevvel", 6: "Cemaziyelahir", 7: "Recep", 8: "Şaban",
+    9: "Ramazan", 10: "Şevval", 11: "Zilkade", 12: "Zilhicce",
+}
+
+router = APIRouter()
+
+# (şehir, yıl, ay) -> (çekildiği an, {"YYYY-MM-DD": gün_kaydı})
+_cache: dict[tuple[str, int, int], tuple[float, dict[str, dict]]] = {}
+_locks: dict[tuple[str, int, int], asyncio.Lock] = {}
+_client: httpx.AsyncClient | None = None
+
+
+def _http() -> httpx.AsyncClient:
+    global _client
+    if _client is None:
+        _client = httpx.AsyncClient(timeout=httpx.Timeout(15.0), headers={"User-Agent": "takvim-yapragi-api"})
+    return _client
+
+
+def _clean_time(value: str) -> str:
+    """'06:23 (+03)' -> '06:23'."""
+    return value.split(" ")[0].strip()
+
+
+def _parse_day(item: dict) -> dict:
+    greg = item["date"]["gregorian"]["date"]  # DD-MM-YYYY
+    d = datetime.strptime(greg, "%d-%m-%Y").date()
+    hijri = item["date"]["hijri"]
+    h_day = int(hijri["day"])
+    h_month = int(hijri["month"]["number"])
+    h_year = int(hijri["year"])
+    h_month_tr = HIJRI_MONTHS_TR[h_month]
+    day = {
+        "date": d.isoformat(),               # 2026-12-12 (kendi API'mizin formatı)
+        "date_tr": d.strftime("%d.%m.%Y"),  # 12.12.2026 (ekranda göstermek için)
+        "hijri": f"{h_day} {h_month_tr} {h_year}",
+        "hijri_day": h_day,
+        "hijri_month": h_month,
+        "hijri_month_name": h_month_tr,
+        "hijri_year": h_year,
+    }
+    timings = item["timings"]
+    for ours, theirs in TIMING_MAP.items():
+        day[ours] = _clean_time(timings[theirs])
+    return day
+
+
+async def _fetch_month(city: str, year: int, month: int) -> dict[str, dict]:
+    params: dict[str, str | int] = {"method": METHOD, "calendarMethod": "DIYANET"}
+    if city in COORD_OVERRIDES:
+        lat, lon = COORD_OVERRIDES[city]
+        url = f"{ALADHAN_BASE}/calendar/{year}/{month}"
+        params.update(latitude=lat, longitude=lon, timezonestring=TURKEY_TZ)
+    else:
+        url = f"{ALADHAN_BASE}/calendarByCity/{year}/{month}"
+        params.update(city=CITIES[city][1], country="Turkey")
+
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        try:
+            resp = await _http().get(url, params=params)
+            resp.raise_for_status()
+            payload = resp.json()
+            if payload.get("code") != 200 or not isinstance(payload.get("data"), list):
+                raise ValueError(f"Beklenmeyen Aladhan cevabı: {str(payload)[:200]}")
+            items = payload["data"]
+            tz = items[0].get("meta", {}).get("timezone") if items else None
+            if tz and tz != TURKEY_TZ:
+                # Şehir yanlış ülkede bulunduysa vakitler tamamen yanlış olur.
+                log.error("Şehir %s için saat dilimi %s döndü (beklenen %s)", city, tz, TURKEY_TZ)
+                raise ValueError(f"{city} yanlış konuma düştü (saat dilimi {tz})")
+            return {day["date"]: day for day in map(_parse_day, items)}
+        except (httpx.HTTPError, ValueError, KeyError) as exc:
+            last_exc = exc
+            log.warning("Aladhan isteği başarısız (%s/%s %s, deneme %d): %s", year, month, city, attempt + 1, exc)
+            await asyncio.sleep(0.5 * (attempt + 1))
+    assert last_exc is not None
+    raise last_exc
+
+
+async def get_month(city: str, year: int, month: int) -> dict[str, dict]:
+    key = (city, year, month)
+    cached = _cache.get(key)
+    if cached and time.time() - cached[0] < CACHE_TTL_SECONDS:
+        return cached[1]
+    lock = _locks.setdefault(key, asyncio.Lock())
+    async with lock:
+        cached = _cache.get(key)
+        if cached and time.time() - cached[0] < CACHE_TTL_SECONDS:
+            return cached[1]
+        try:
+            days = await _fetch_month(city, year, month)
+        except Exception:
+            if cached:  # Aladhan çöktüyse eski veriyi ver; vakitler zaten değişmez.
+                log.warning("Aladhan'a ulaşılamadı, %s için önbellekteki eski veri kullanılıyor", key)
+                return cached[1]
+            raise
+        _cache[key] = (time.time(), days)
+        return days
+
+
+def _months_between(start: date, end: date) -> list[tuple[int, int]]:
+    months, y, m = [], start.year, start.month
+    while (y, m) <= (end.year, end.month):
+        months.append((y, m))
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+    return months
+
+
+def _today_tr() -> date:
+    return (datetime.now(timezone.utc) + timedelta(hours=3)).date()  # Türkiye UTC+3, yaz saati yok.
+
+
+@router.get("/api/v1/prayer-times")
+async def prayer_times(
+    response: Response,
+    city: str = Query("izmir", description="İl kısa adı, örn. izmir, istanbul, sanliurfa"),
+    start: date | None = Query(None, description="YYYY-MM-DD; boşsa bugün (Türkiye saati)"),
+    days: int = Query(30, ge=1, le=MAX_DAYS),
+):
+    city = city.strip().lower()
+    if city not in CITIES:
+        raise HTTPException(404, detail=f"Bilinmeyen il: {city}. Liste için /api/v1/prayer-times/cities")
+    start = start or _today_tr()
+    end = start + timedelta(days=days - 1)
+
+    try:
+        month_data = await asyncio.gather(*(get_month(city, y, m) for y, m in _months_between(start, end)))
+    except Exception:
+        log.exception("Namaz vakitleri alınamadı")
+        raise HTTPException(503, detail="Namaz vakitleri şu an alınamıyor, lütfen sonra tekrar deneyin.")
+
+    merged: dict[str, dict] = {}
+    for md in month_data:
+        merged.update(md)
+    result = []
+    for i in range(days):
+        key = (start + timedelta(days=i)).isoformat()
+        if key in merged:
+            result.append(merged[key])
+
+    # Telefon ve aradaki önbellekler 6 saat boyunca aynı cevabı tekrar kullanabilir.
+    response.headers["Cache-Control"] = "public, max-age=21600"
+    return {
+        "city": city,
+        "city_name": CITIES[city][0],
+        "method": METHOD,
+        "method_name": "Diyanet İşleri Başkanlığı",
+        "start": start.isoformat(),
+        "end": end.isoformat(),
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "days": result,
+    }
+
+
+_TR_ALPHABET = "abcçdefgğhıijklmnoöprsştuüvyz"
+
+
+def _tr_key(name: str) -> list[int]:
+    """Türk alfabesine göre sıralama (Çorum, Ç harfinde; İzmir, I'dan sonra)."""
+    lower = name.replace("I", "ı").replace("İ", "i").lower().replace("â", "a")
+    return [_TR_ALPHABET.index(ch) if ch in _TR_ALPHABET else 99 for ch in lower]
+
+
+@router.get("/api/v1/prayer-times/cities")
+async def prayer_cities(response: Response):
+    response.headers["Cache-Control"] = "public, max-age=604800"
+    return [{"slug": slug, "name": name} for slug, (name, _) in sorted(CITIES.items(), key=lambda kv: _tr_key(kv[1][0]))]
