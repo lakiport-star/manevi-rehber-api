@@ -13,6 +13,7 @@ Uç noktalar:
   GET  /health                               Render uyanık mı? (uptime izleyici için)
   GET  /api/v1/categories                    v1.3.0 ile aynı
   GET  /api/v1/daily?category=...&target_date=YYYY-MM-DD           v1.3.0 ile aynı yanıt
+       ...&city=İzmir  eklenirse aynı yanıtta prayer_times (o günün vakitleri) da gelir
   GET  /api/v1/daily/range?category=...&start=YYYY-MM-DD&days=30   YENİ: cihazda önbellek için
   POST /api/v1/admin/fill-schedule?days=400  (X-Admin-Key başlığı ile)
   GET  /api/v1/prayer-times?city=izmir&start=YYYY-MM-DD&days=30    YENİ: Diyanet vakitleri
@@ -28,9 +29,11 @@ from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 
 from db import Repo
+import prayer_times
 from prayer_times import router as prayer_router
 
 TZ = ZoneInfo("Europe/Istanbul")
@@ -114,6 +117,40 @@ def to_v1(pkg: dict, category: str) -> dict:
     }
 
 
+PRAYER_KEYS = ("date_tr", "hijri", "imsak", "gunes", "ogle", "ikindi", "aksam", "yatsi")
+
+
+async def prayer_days(city: Optional[str], start: date, days: int) -> Optional[dict[str, dict]]:
+    """İl verilmişse {"YYYY-MM-DD": vakitler}; il yoksa ya da vakit servisi yanıt vermezse None.
+
+    Vakitler alınamasa bile günün içeriği yine döner (uygulama boş kalmaz).
+    """
+    if not city:
+        return None
+    slug = prayer_times.resolve_city(city)
+    if slug is None:
+        raise HTTPException(404, f"Bilinmeyen il: {city}")
+    end = start + timedelta(days=days - 1)
+    merged: dict[str, dict] = {}
+    try:
+        for y, m in prayer_times._months_between(start, end):
+            merged.update(await prayer_times.get_month(slug, y, m))
+    except Exception:  # noqa: BLE001
+        prayer_times.log.exception("Birleşik uçta namaz vakitleri alınamadı")
+        return None
+    return {"_city": slug, **merged}
+
+
+def _prayer_for(pdays: Optional[dict], d: date) -> Optional[dict]:
+    if pdays is None:
+        return None
+    day = pdays.get(d.isoformat())
+    if not day:
+        return None
+    city = pdays["_city"]
+    return {"city": city, "city_name": prayer_times.CITIES[city][0], **{k: day[k] for k in PRAYER_KEYS}}
+
+
 def _has_content(pkg: dict) -> bool:
     return any(pkg.get(k) for k in ("ayet", "hadis", "dua", "soz"))
 
@@ -141,47 +178,56 @@ def get_categories() -> dict:
 
 
 @app.get("/api/v1/daily")
-def get_daily_package(
+async def get_daily_package(
     response: Response,
     category: str = Query(DEFAULT_CATEGORY, max_length=64, description="Kategori ID"),
     target_date: Optional[str] = Query(None, description="Tarih (YYYY-MM-DD)"),
+    city: Optional[str] = Query(None, max_length=40, description="İl (örn. İzmir). Verilirse yanıtta prayer_times da gelir."),
     repo: Repo = Depends(get_repo),
 ) -> dict:
     d = parse_target_date(target_date)
     try:
-        pkg = repo.rpc("get_daily_package", {"p_date": d.isoformat(), "p_category": category})
+        pkg = await run_in_threadpool(
+            repo.rpc, "get_daily_package", {"p_date": d.isoformat(), "p_category": category}
+        )
     except Exception as e:  # noqa: BLE001
         raise HTTPException(500, f"Veri tabanı bağlantı hatası: {e}")
     if not pkg or not _has_content(pkg):
         raise HTTPException(404, f"'{category}' kategorisinde içerik bulunamadı.")
+    body = to_v1(pkg, category)
+    if city:
+        body["prayer_times"] = _prayer_for(await prayer_days(city, d, 1), d)
     _cache_headers(response, d)
-    return to_v1(pkg, category)
+    return body
 
 
 @app.get("/api/v1/daily/range")
-def get_daily_range(
+async def get_daily_range(
     response: Response,
     category: str = Query(DEFAULT_CATEGORY, max_length=64),
     start: Optional[str] = Query(None, description="YYYY-MM-DD; boşsa bugün (İstanbul)"),
     days: int = Query(30, ge=1, le=MAX_RANGE_DAYS),
+    city: Optional[str] = Query(None, max_length=40, description="İl; verilirse her güne vakitler eklenir"),
     repo: Repo = Depends(get_repo),
 ) -> dict:
     s = parse_target_date(start)
     try:
-        items: list[dict[str, Any]] = repo.rpc(
-            "get_daily_range", {"p_start": s.isoformat(), "p_days": days, "p_category": category}
+        items: list[dict[str, Any]] = await run_in_threadpool(
+            repo.rpc, "get_daily_range", {"p_start": s.isoformat(), "p_days": days, "p_category": category}
         ) or []
     except Exception as e:  # noqa: BLE001
         raise HTTPException(500, f"Veri tabanı bağlantı hatası: {e}")
     if not items or not _has_content(items[0]):
         raise HTTPException(404, f"'{category}' kategorisinde içerik bulunamadı.")
+    pdays = await prayer_days(city, s, days) if city else None
+    out = []
+    for i, p in enumerate(items):
+        body = to_v1(p, category)
+        if city:
+            body["prayer_times"] = _prayer_for(pdays, s + timedelta(days=i))
+        out.append(body)
     _cache_headers(response, s + timedelta(days=days - 1))
-    return {
-        "start": s.isoformat(),
-        "days": days,
-        "category_id": category,
-        "items": [to_v1(p, category) for p in items],
-    }
+    return {"start": s.isoformat(), "days": days, "category_id": category, "items": out}
 
 
 @app.post("/api/v1/admin/fill-schedule")
