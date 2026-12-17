@@ -102,7 +102,7 @@ def _parse_day(item: dict) -> dict:
     return day
 
 
-async def _fetch_month(city: str, year: int, month: int) -> dict[str, dict]:
+async def _fetch_month_calendar(city: str, year: int, month: int) -> dict[str, dict]:
     params: dict[str, str | int] = {"method": METHOD, "calendarMethod": "DIYANET"}
     if city in COORD_OVERRIDES:
         lat, lon = COORD_OVERRIDES[city]
@@ -133,6 +133,61 @@ async def _fetch_month(city: str, year: int, month: int) -> dict[str, dict]:
             await asyncio.sleep(0.5 * (attempt + 1))
     assert last_exc is not None
     raise last_exc
+
+
+DAY_CONCURRENCY = 8
+
+
+def _base_params(city: str) -> dict[str, str | int]:
+    params: dict[str, str | int] = {"method": METHOD, "calendarMethod": "DIYANET"}
+    if city in COORD_OVERRIDES:
+        lat, lon = COORD_OVERRIDES[city]
+        params.update(latitude=lat, longitude=lon, timezonestring=TURKEY_TZ)
+    else:
+        params.update(city=CITIES[city][1], country="Turkey")
+    return params
+
+
+async def _fetch_one_day(city: str, d: date, sem: asyncio.Semaphore) -> dict:
+    path = "timings" if city in COORD_OVERRIDES else "timingsByCity"
+    url = f"{ALADHAN_BASE}/{path}/{d:%d-%m-%Y}"
+    last_exc: Exception | None = None
+    async with sem:
+        for attempt in range(3):
+            try:
+                resp = await _http().get(url, params=_base_params(city))
+                resp.raise_for_status()
+                payload = resp.json()
+                item = payload.get("data")
+                if payload.get("code") != 200 or not isinstance(item, dict):
+                    raise ValueError(f"Beklenmeyen Aladhan cevabı: {str(payload)[:200]}")
+                tz = item.get("meta", {}).get("timezone")
+                if tz and tz != TURKEY_TZ:
+                    raise ValueError(f"{city} yanlış konuma düştü (saat dilimi {tz})")
+                return _parse_day(item)
+            except (httpx.HTTPError, ValueError, KeyError) as exc:
+                last_exc = exc
+                await asyncio.sleep(0.5 * (attempt + 1))
+    assert last_exc is not None
+    raise last_exc
+
+
+async def _fetch_month_day_by_day(city: str, year: int, month: int) -> dict[str, dict]:
+    """Aladhan'ın aylık takvim ucu çöktüğünde (Aralık 2026'da yaşandı) günlük uçtan tek tek çeker."""
+    import calendar as _calendar
+
+    sem = asyncio.Semaphore(DAY_CONCURRENCY)
+    n = _calendar.monthrange(year, month)[1]
+    days = await asyncio.gather(*(_fetch_one_day(city, date(year, month, i), sem) for i in range(1, n + 1)))
+    return {day["date"]: day for day in days}
+
+
+async def _fetch_month(city: str, year: int, month: int) -> dict[str, dict]:
+    try:
+        return await _fetch_month_calendar(city, year, month)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Aylık takvim ucu başarısız (%s %s/%s): %s; günlük uca geçiliyor", city, year, month, exc)
+        return await _fetch_month_day_by_day(city, year, month)
 
 
 async def get_month(city: str, year: int, month: int) -> dict[str, dict]:
