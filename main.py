@@ -20,8 +20,11 @@ Uç noktalar:
 """
 from __future__ import annotations
 
+import logging
 import os
 import secrets
+import threading
+import time
 from datetime import date, datetime, timedelta
 from functools import lru_cache
 from typing import Any, Optional
@@ -33,9 +36,17 @@ from fastapi.middleware.cors import CORSMiddleware
 from db import Repo
 from prayer_times import router as prayer_router
 
+log = logging.getLogger("manevi_rehber")
+
 TZ = ZoneInfo("Europe/Istanbul")
 MAX_RANGE_DAYS = 62
 DEFAULT_CATEGORY = "sabir_metanet"
+DB_ERROR_MSG = "Veri tabanı bağlantı hatası."
+
+# /admin uç noktası için kaba kuvvet koruması: pencere içinde bu kadar hatalı
+# denemeden sonra pencere bitene kadar tüm admin istekleri reddedilir.
+ADMIN_MAX_FAILURES = 10
+ADMIN_WINDOW_SECONDS = 600
 
 app = FastAPI(title="Manevi Rehber API", version="2.0.0")
 
@@ -60,6 +71,8 @@ CATEGORIES = [
     {"id": "ilim_tefekkur", "title": "İlim ve Tefekkür"},
     {"id": "dua_yakaris", "title": "Sığınma ve Yakarış"},
 ]
+
+CATEGORY_IDS = frozenset(c["id"] for c in CATEGORIES)
 
 
 @lru_cache
@@ -92,11 +105,11 @@ def _card(item: Optional[dict]) -> dict:
     return {"text": item.get("text") or "", "source": item.get("source") or ""}
 
 
-def to_v1(pkg: dict, category: str) -> dict:
+def to_v1(pkg: dict, category: str, fallback_date: Optional[date] = None) -> dict:
     """Veritabanı paketini v1.3.0 yanıt şekline çevirir (FlutterFlow JSON yolları aynı kalır)."""
     culture = pkg.get("culture") or {}
     return {
-        "date": str(pkg.get("date")),
+        "date": str(pkg.get("date") or fallback_date or ""),
         "category_id": category,
         "content": {
             "verse": _card(pkg.get("ayet")),
@@ -116,6 +129,46 @@ def to_v1(pkg: dict, category: str) -> dict:
 
 def _has_content(pkg: dict) -> bool:
     return any(pkg.get(k) for k in ("ayet", "hadis", "dua", "soz"))
+
+
+def _check_category(category: str) -> None:
+    # Bilinmeyen kategori için veritabanına gitmeden, v1.3.0 ile aynı 404 mesajı.
+    if category not in CATEGORY_IDS:
+        raise HTTPException(404, f"'{category}' kategorisinde içerik bulunamadı.")
+
+
+def _rpc(repo: Repo, fn: str, params: dict) -> Any:
+    """Hata ayrıntısı loga yazılır; istemciye sabit mesaj döner (iç bilgi sızmasın)."""
+    try:
+        return repo.rpc(fn, params)
+    except Exception:  # noqa: BLE001
+        log.exception("RPC %s başarısız", fn)
+        raise HTTPException(500, DB_ERROR_MSG) from None
+
+
+class _FailureLimiter:
+    def __init__(self, max_failures: int, window: float) -> None:
+        self.max_failures = max_failures
+        self.window = window
+        self._failures: list[float] = []
+        self._lock = threading.Lock()
+
+    def _prune(self, now: float) -> None:
+        self._failures = [t for t in self._failures if now - t < self.window]
+
+    def blocked(self) -> bool:
+        with self._lock:
+            self._prune(time.monotonic())
+            return len(self._failures) >= self.max_failures
+
+    def record_failure(self) -> None:
+        with self._lock:
+            now = time.monotonic()
+            self._prune(now)
+            self._failures.append(now)
+
+
+admin_limiter = _FailureLimiter(ADMIN_MAX_FAILURES, ADMIN_WINDOW_SECONDS)
 
 
 def _cache_headers(response: Response, last_day: date) -> None:
@@ -147,15 +200,13 @@ def get_daily_package(
     target_date: Optional[str] = Query(None, description="Tarih (YYYY-MM-DD)"),
     repo: Repo = Depends(get_repo),
 ) -> dict:
+    _check_category(category)
     d = parse_target_date(target_date)
-    try:
-        pkg = repo.rpc("get_daily_package", {"p_date": d.isoformat(), "p_category": category})
-    except Exception as e:  # noqa: BLE001
-        raise HTTPException(500, f"Veri tabanı bağlantı hatası: {e}")
+    pkg = _rpc(repo, "get_daily_package", {"p_date": d.isoformat(), "p_category": category})
     if not pkg or not _has_content(pkg):
         raise HTTPException(404, f"'{category}' kategorisinde içerik bulunamadı.")
     _cache_headers(response, d)
-    return to_v1(pkg, category)
+    return to_v1(pkg, category, d)
 
 
 @app.get("/api/v1/daily/range")
@@ -166,21 +217,20 @@ def get_daily_range(
     days: int = Query(30, ge=1, le=MAX_RANGE_DAYS),
     repo: Repo = Depends(get_repo),
 ) -> dict:
+    _check_category(category)
     s = parse_target_date(start)
-    try:
-        items: list[dict[str, Any]] = repo.rpc(
-            "get_daily_range", {"p_start": s.isoformat(), "p_days": days, "p_category": category}
-        ) or []
-    except Exception as e:  # noqa: BLE001
-        raise HTTPException(500, f"Veri tabanı bağlantı hatası: {e}")
-    if not items or not _has_content(items[0]):
+    items: list[dict[str, Any]] = _rpc(
+        repo, "get_daily_range", {"p_start": s.isoformat(), "p_days": days, "p_category": category}
+    ) or []
+    # Tek bir günün boş olması tüm aralığı düşürmesin; hiç içerik yoksa 404.
+    if not any(_has_content(p) for p in items):
         raise HTTPException(404, f"'{category}' kategorisinde içerik bulunamadı.")
     _cache_headers(response, s + timedelta(days=days - 1))
     return {
         "start": s.isoformat(),
         "days": days,
         "category_id": category,
-        "items": [to_v1(p, category) for p in items],
+        "items": [to_v1(p, category, s + timedelta(days=i)) for i, p in enumerate(items)],
     }
 
 
@@ -190,7 +240,16 @@ def fill_schedule(
     x_admin_key: Optional[str] = Header(None),
     repo: Repo = Depends(get_repo),
 ) -> dict:
+    if admin_limiter.blocked():
+        raise HTTPException(429, "Çok fazla hatalı deneme. Daha sonra tekrar deneyin.")
     expected = os.environ.get("ADMIN_KEY")
     if not expected or not x_admin_key or not secrets.compare_digest(x_admin_key, expected):
+        admin_limiter.record_failure()
         raise HTTPException(401, "Yetkisiz.")
-    return repo.rpc("fill_schedule_ahead", {"p_days": days})
+    try:
+        return repo.admin_rpc("fill_schedule_ahead", {"p_days": days})
+    except Exception:  # noqa: BLE001
+        log.exception("fill_schedule_ahead başarısız")
+        raise HTTPException(
+            500, "Takvim doldurulamadı. SUPABASE_SERVICE_KEY tanımlı mı? Ayrıntı sunucu logunda."
+        ) from None
