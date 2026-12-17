@@ -15,6 +15,8 @@ Uç noktalar:
   GET  /api/v1/daily?category=...&target_date=YYYY-MM-DD           v1.3.0 ile aynı yanıt
   GET  /api/v1/daily/range?category=...&start=YYYY-MM-DD&days=30   YENİ: cihazda önbellek için
   POST /api/v1/admin/fill-schedule?days=400  (X-Admin-Key başlığı ile)
+  GET  /api/v1/prayer-times?city=izmir&start=YYYY-MM-DD&days=30    YENİ: Diyanet vakitleri
+  GET  /api/v1/prayer-times/cities                                  YENİ: 81 il listesi
 """
 from __future__ import annotations
 
@@ -32,6 +34,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 
 from db import Repo
+from prayer_times import router as prayer_router
 
 log = logging.getLogger("manevi_rehber")
 
@@ -53,6 +56,8 @@ app.add_middleware(
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
+
+app.include_router(prayer_router)  # /api/v1/prayer-times ve /api/v1/prayer-times/cities
 
 CATEGORIES = [
     {"id": "huzur_sekinet", "title": "İç Huzur ve Sekinet"},
