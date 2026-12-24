@@ -96,6 +96,10 @@ CITIES: dict[str, tuple[str, str]] = {
 
 # Coğrafi kodlamada yanlış yere düşen il olursa buraya (enlem, boylam) eklenir.
 # Bu durumda Aladhan'ın şehir adıyla değil koordinatla çalışan uç noktası kullanılır.
-COORD_OVERRIDES: dict[str, tuple[float, float]] = {}
+COORD_OVERRIDES: dict[str, tuple[float, float]] = {
+    # Aladhan "Aksaray" adını ilin dışında bir yere yerleştiriyor; vakitler Diyanet
+    # takviminden 4-6 dk erken çıkıyordu (24.12.2026). İl merkezi koordinatıyla birebir tutuyor.
+    "aksaray": (38.3687, 34.0370),
+}
 
 assert len(CITIES) == 81, len(CITIES)
