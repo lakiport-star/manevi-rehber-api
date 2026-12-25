@@ -29,6 +29,7 @@ from datetime import date, datetime, timedelta, timezone
 import httpx
 from fastapi import APIRouter, HTTPException, Query, Response
 
+import backup_times
 from cities import CITIES, COORD_OVERRIDES
 
 log = logging.getLogger("prayer_times")
@@ -38,6 +39,10 @@ METHOD = 13  # Diyanet İşleri Başkanlığı
 TURKEY_TZ = "Europe/Istanbul"
 CACHE_TTL_SECONDS = 7 * 24 * 3600  # Bir ayın vakitleri değişmez; haftada bir tazelemek yeterli.
 MAX_DAYS = 31
+# Yedek hazırsa Aladhan en çok bu kadar beklenir; telefon zaman aşımına düşmesin.
+PRIMARY_TIMEOUT_SECONDS = 10
+# Aladhan çöktükten sonra yedek/eski veri bu süre kullanılır, sonra Aladhan yeniden denenir.
+RETRY_AFTER_SECONDS = 15 * 60
 
 # Aladhan anahtarı -> bizim alan adımız.
 # VARSAYIM: Diyanet'in "İmsak" vakti, sabah namazı vaktinin girişidir ve
@@ -83,9 +88,17 @@ def _parse_day(item: dict) -> dict:
     greg = item["date"]["gregorian"]["date"]  # DD-MM-YYYY
     d = datetime.strptime(greg, "%d-%m-%Y").date()
     hijri = item["date"]["hijri"]
-    h_day = int(hijri["day"])
-    h_month = int(hijri["month"]["number"])
-    h_year = int(hijri["year"])
+    timings = item["timings"]
+    return _day_record(
+        d,
+        (int(hijri["day"]), int(hijri["month"]["number"]), int(hijri["year"])),
+        [_clean_time(timings[theirs]) for theirs in TIMING_MAP.values()],
+    )
+
+
+def _day_record(d: date, hijri: tuple[int, int, int], times: list[str]) -> dict:
+    """Aladhan ve yedek veri için ortak gün kaydı; times sırası TIMING_MAP ile aynıdır."""
+    h_day, h_month, h_year = hijri
     h_month_tr = HIJRI_MONTHS_TR[h_month]
     day = {
         "date": d.isoformat(),               # 2026-12-12 (kendi API'mizin formatı)
@@ -96,9 +109,7 @@ def _parse_day(item: dict) -> dict:
         "hijri_month_name": h_month_tr,
         "hijri_year": h_year,
     }
-    timings = item["timings"]
-    for ours, theirs in TIMING_MAP.items():
-        day[ours] = _clean_time(timings[theirs])
+    day.update(zip(TIMING_MAP, times))
     return day
 
 
@@ -182,12 +193,27 @@ async def _fetch_month_day_by_day(city: str, year: int, month: int) -> dict[str,
     return {day["date"]: day for day in days}
 
 
-async def _fetch_month(city: str, year: int, month: int) -> dict[str, dict]:
+def _backup_month(city: str, year: int, month: int) -> dict[str, dict] | None:
     try:
-        return await _fetch_month_calendar(city, year, month)
+        rows = backup_times.month(city, year, month)
+        return {d: _day_record(date.fromisoformat(d), h, t) for d, h, t in rows} if rows else None
+    except Exception:  # noqa: BLE001 — yedek dosyadaki sorun, çalışan Aladhan'ı etkilemesin.
+        log.exception("Yedek vakit dosyası okunamadı")
+        return None
+
+
+async def _fetch_month(city: str, year: int, month: int, fallback: dict[str, dict] | None) -> tuple[dict[str, dict], bool]:
+    """(vakitler, Aladhan'dan mı) döndürür. fallback varsa Aladhan kısa süre denenir."""
+    try:
+        # timeout=None: elde başka veri yoksa denemelerin hepsi beklenir.
+        timeout = PRIMARY_TIMEOUT_SECONDS if fallback else None
+        return await asyncio.wait_for(_fetch_month_calendar(city, year, month), timeout), True
     except Exception as exc:  # noqa: BLE001
+        if fallback:
+            log.warning("Aladhan başarısız (%s %s/%s): %r; yedek veri kullanılıyor", city, year, month, exc)
+            return fallback, False
         log.warning("Aylık takvim ucu başarısız (%s %s/%s): %s; günlük uca geçiliyor", city, year, month, exc)
-        return await _fetch_month_day_by_day(city, year, month)
+        return await _fetch_month_day_by_day(city, year, month), True
 
 
 async def get_month(city: str, year: int, month: int) -> dict[str, dict]:
@@ -200,14 +226,13 @@ async def get_month(city: str, year: int, month: int) -> dict[str, dict]:
         cached = _cache.get(key)
         if cached and time.time() - cached[0] < CACHE_TTL_SECONDS:
             return cached[1]
-        try:
-            days = await _fetch_month(city, year, month)
-        except Exception:
-            if cached:  # Aladhan çöktüyse eski veriyi ver; vakitler zaten değişmez.
-                log.warning("Aladhan'a ulaşılamadı, %s için önbellekteki eski veri kullanılıyor", key)
-                return cached[1]
-            raise
-        _cache[key] = (time.time(), days)
+        # Eski önbellek (vakitler değişmez) yoksa dosyadaki yedek; ikisi de yoksa Aladhan'ın günlük ucu.
+        fallback = cached[1] if cached else _backup_month(city, year, month)
+        days, fresh = await _fetch_month(city, year, month, fallback)
+        fetched_at = time.time()
+        if not fresh:
+            fetched_at -= CACHE_TTL_SECONDS - RETRY_AFTER_SECONDS
+        _cache[key] = (fetched_at, days)
         return days
 
 
